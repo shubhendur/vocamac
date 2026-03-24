@@ -60,6 +60,7 @@ VocaMac/
 ## Build & Run
 
 ```bash
+make clean install
 # Build + install to /Applications (recommended)
 make install
 
