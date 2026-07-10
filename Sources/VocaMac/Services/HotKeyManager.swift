@@ -164,7 +164,7 @@ final class HotKeyManager {
     ///   - mode: New activation mode
     ///   - doubleTapThreshold: New double-tap detection window (seconds)
     ///   - safetyTimeout: New safety timer duration (seconds). Should be
-    ///     `maxRecordingDuration + 5` to act as a backstop after AudioEngine's
+    ///     `maxRecordingSeconds + 5` to act as a backstop after AudioEngine's
     ///     own max-duration callback.
     func updateConfiguration(
         keyCode: Int? = nil,
@@ -385,7 +385,7 @@ final class HotKeyManager {
     /// This prevents the app from getting stuck in a "recording" state indefinitely.
     ///
     /// The timeout is set via `startListening(safetyTimeout:)` and should be
-    /// slightly longer than `maxRecordingDuration` so that AudioEngine's own
+    /// slightly longer than `maxRecordingSeconds` so that AudioEngine's own
     /// max-duration callback fires first under normal conditions. The safety
     /// timer only kicks in when a key-up event is completely lost.
     private func startSafetyTimer() {

@@ -5,6 +5,7 @@
 // Organized into tabs: General, Models, Audio, Debug, About.
 
 import SwiftUI
+import UniformTypeIdentifiers
 
 extension Notification.Name {
     static let showOnboarding = Notification.Name("com.vocamac.showOnboarding")
@@ -60,7 +61,7 @@ struct GeneralSettingsTab: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
-                .onChange(of: appState.activationMode) { newMode in
+                .onChange(of: appState.activationMode) { _, newMode in
                     appState.hotKeyManager.updateConfiguration(mode: newMode)
                 }
 
@@ -76,7 +77,7 @@ struct GeneralSettingsTab: View {
                         Text(hotKey.name).tag(hotKey.keyCode)
                     }
                 }
-                .onChange(of: appState.hotKeyCode) { newCode in
+                .onChange(of: appState.hotKeyCode) { _, newCode in
                     appState.hotKeyManager.updateConfiguration(keyCode: newCode)
                 }
 
@@ -92,7 +93,7 @@ struct GeneralSettingsTab: View {
                             .monospacedDigit()
                             .frame(width: 40)
                     }
-                    .onChange(of: appState.doubleTapThreshold) { newVal in
+                    .onChange(of: appState.doubleTapThreshold) { _, newVal in
                         appState.hotKeyManager.updateConfiguration(doubleTapThreshold: newVal)
                     }
 
@@ -146,6 +147,20 @@ struct GeneralSettingsTab: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Section("Live Transcription") {
+                Toggle("Type text live as you speak", isOn: $appState.liveTranscriptionEnabled)
+
+                Text("Each phrase is typed at your cursor after a short pause, instead of all at once when you finish. Works with both WhisperKit and Parakeet. Uses neural voice detection (Silero VAD), so it works even with steady background noise like a fan or AC.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if appState.activeEngine == .parakeet && !appState.isParakeetSupported {
+                    Text("Parakeet requires macOS 14 (Sonoma) or later.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section("Behavior") {
                 Toggle("Launch at Login", isOn: Binding(
                     get: { appState.launchAtLogin },
@@ -221,6 +236,10 @@ struct PermissionRow: View {
 struct ModelSettingsTab: View {
     @EnvironmentObject var appState: AppState
     @StateObject private var processMonitor = ProcessMonitor()
+
+    // File transcription state
+    @State private var showFileImporter = false
+    @State private var fileTranscribeModel: ModelSize = .tiny
 
     var body: some View {
         ScrollView {
@@ -349,8 +368,109 @@ struct ModelSettingsTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                // File transcription
+                fileTranscriptionSection
             }
             .padding()
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.audio, .audiovisualContent, .movie, .video, .mpeg4Movie],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let model = fileTranscribeModel
+                Task { await appState.transcribeFile(url: url, using: model) }
+            case .failure(let error):
+                appState.fileTranscriptionError = error.localizedDescription
+            }
+        }
+        .onAppear {
+            // Default the file model to the currently selected model.
+            if let current = ModelSize(rawValue: appState.selectedModelSize) {
+                fileTranscribeModel = current
+            }
+        }
+    }
+
+    private var fileTranscriptionSection: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Transcribe a File", systemImage: "doc.badge.plus")
+                    .font(.headline)
+
+                Text("Transcribe an existing audio or video file (mp3, m4a, wav, mov, mp4, and more). Pick a model, then choose a file.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Picker("Model", selection: $fileTranscribeModel) {
+                        ForEach(appState.availableModels) { model in
+                            Text(model.size.displayName).tag(model.size)
+                        }
+                    }
+                    .frame(maxWidth: 260)
+
+                    Spacer()
+
+                    Button {
+                        appState.fileTranscriptionResult = ""
+                        appState.fileTranscriptionError = nil
+                        showFileImporter = true
+                    } label: {
+                        Label("Choose File…", systemImage: "folder")
+                    }
+                    .disabled(appState.fileTranscriptionInProgress)
+                }
+
+                if appState.fileTranscriptionInProgress {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(appState.fileTranscriptionStatus.isEmpty ? "Working…" : appState.fileTranscriptionStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let error = appState.fileTranscriptionError {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(error).font(.caption).foregroundStyle(.orange)
+                    }
+                }
+
+                if !appState.fileTranscriptionResult.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Result — \(appState.fileTranscriptionFileName)")
+                                .font(.caption).fontWeight(.semibold)
+                            Spacer()
+                            Button {
+                                let pb = NSPasteboard.general
+                                pb.clearContents()
+                                pb.setString(appState.fileTranscriptionResult, forType: .string)
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                            }
+                            .controlSize(.small)
+                        }
+                        ScrollView {
+                            Text(appState.fileTranscriptionResult)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                        .padding(8)
+                        .background(Color.secondary.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+            .padding(4)
         }
     }
 }
@@ -476,9 +596,10 @@ struct ModelRow: View {
                 Button("Download & Load") {
                     Task {
                         await appState.downloadModel(model.size)
-                        if appState.availableModels.first(where: { $0.size == model.size })?.isDownloaded == true {
-                            await appState.loadModel(model.size)
-                        }
+                        // Condition to check if the model is supported or not. It is commented to use the highest model. The big model. 
+                        // if appState.availableModels.first(where: { $0.size == model.size })?.isDownloaded == true {
+                        //     await appState.loadModel(model.size)
+                        // }
                     }
                 }
                 .controlSize(.small)
@@ -497,20 +618,6 @@ struct AudioSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("Recording") {
-                Picker("Max recording duration", selection: $appState.maxRecordingDuration) {
-                    Text("15 seconds").tag(15)
-                    Text("30 seconds").tag(30)
-                    Text("60 seconds").tag(60)
-                    Text("120 seconds").tag(120)
-                    Text("300 seconds (5 min)").tag(300)
-                }
-
-                Text("Recording will automatically stop after this duration.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
             Section("Silence Detection") {
                 HStack {
                     Text("Sensitivity")
@@ -525,21 +632,45 @@ struct AudioSettingsTab: View {
                         .frame(width: 50, alignment: .trailing)
                 }
 
-                HStack {
-                    Text("Auto-stop after silence")
-                    Slider(
-                        value: $appState.silenceDuration,
-                        in: 0.5...5.0,
-                        step: 0.5
-                    )
-                    Text("\(String(format: "%.1f", appState.silenceDuration))s")
-                        .monospacedDigit()
-                        .frame(width: 35)
+                Toggle("Auto-stop after silence", isOn: $appState.autoStopOnSilenceEnabled)
+
+                if appState.autoStopOnSilenceEnabled {
+                    HStack {
+                        Text("Stop after")
+                        Slider(
+                            value: $appState.silenceDuration,
+                            in: 0.5...10.0,
+                            step: 0.5
+                        )
+                        Text("\(String(format: "%.1f", appState.silenceDuration))s")
+                            .monospacedDigit()
+                            .frame(width: 40)
+                    }
                 }
 
-                Text("In double-tap mode, recording auto-stops after this duration of silence. In push-to-talk mode, you control when to stop by releasing the key.")
+                Text(appState.autoStopOnSilenceEnabled
+                    ? "In double-tap mode, recording auto-stops after this duration of silence. In push-to-talk mode, you control when to stop by releasing the key."
+                    : "Recording will never stop on its own in double-tap mode — double-tap the hotkey again to stop. (In push-to-talk mode, release the key to stop.)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("Capture Source") {
+                Picker("Transcribe audio from", selection: $appState.audioCaptureSource) {
+                    ForEach(AudioCaptureSource.allCases) { src in
+                        Text(src.displayName).tag(src)
+                    }
+                }
+
+                Text(appState.audioCaptureSource.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if appState.audioCaptureSource.needsSystemAudio {
+                    Text("The first time you use system audio, macOS will ask for Screen Recording permission (required to capture speaker output).")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
 
             Section("Sound Effects") {
@@ -703,7 +834,6 @@ struct AboutTab: View {
 
 struct DebugTab: View {
     @EnvironmentObject var appState: AppState
-    @State private var logEntryCount: Int = VocaLogger.logEntryCount
 
     var body: some View {
         Form {
@@ -760,49 +890,6 @@ struct DebugTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-            }
-
-            // Debug Logs
-            Section("Debug Logs") {
-                LabeledContent("Log File") {
-                    Text(VocaLogger.logFileURL().lastPathComponent)
-                        .foregroundStyle(.secondary)
-                }
-
-                LabeledContent("Log Entries") {
-                    Text("\(logEntryCount)")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-
-                HStack {
-                    Button(action: copyDebugLogs) {
-                        Label("Copy to Clipboard", systemImage: "doc.on.clipboard")
-                    }
-                    .help("Copy last 500 lines of logs to clipboard")
-
-                    Spacer()
-
-                    Button(action: exportDebugLogs) {
-                        Label("Export to File…", systemImage: "square.and.arrow.up")
-                    }
-                    .help("Save debug logs to file and reveal in Finder")
-
-                    Spacer()
-
-                    Button(action: {
-                        VocaLogger.clearLogs()
-                        logEntryCount = VocaLogger.logEntryCount
-                    }) {
-                        Label("Clear", systemImage: "trash")
-                            .foregroundStyle(.red)
-                    }
-                    .help("Clear all log entries")
-                }
-
-                Text("Copy or export recent application logs for troubleshooting.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             // Application
@@ -869,35 +956,6 @@ struct DebugTab: View {
         // Give the new instance a moment to start
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             NSApplication.shared.terminate(nil)
-        }
-    }
-
-    // MARK: - Debug Log Actions
-
-    private func copyDebugLogs() {
-        let logs = VocaLogger.exportLogs(lastLines: 500)
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(logs, forType: .string)
-    }
-
-    private func exportDebugLogs() {
-        let logs = VocaLogger.exportLogs(lastLines: 1000)
-
-        let savePanel = NSSavePanel()
-        savePanel.allowedContentTypes = [.plainText]
-        savePanel.nameFieldStringValue = "VocaMac-Debug-\(ISO8601DateFormatter().string(from: Date()).prefix(19)).log"
-        savePanel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
-
-        savePanel.begin { response in
-            if response == .OK, let fileURL = savePanel.url {
-                do {
-                    try logs.write(to: fileURL, atomically: true, encoding: .utf8)
-                    NSWorkspace.shared.selectFile(fileURL.path, inFileViewerRootedAtPath: fileURL.deletingLastPathComponent().path)
-                } catch {
-                    VocaLogger.error(.general, "Failed to export logs: \(error)")
-                }
-            }
         }
     }
 }

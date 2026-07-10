@@ -43,6 +43,40 @@ enum ActivationMode: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+/// Where transcription audio is captured from.
+enum AudioCaptureSource: String, CaseIterable, Codable, Identifiable {
+    case microphone   // Laptop mic (your voice)
+    case systemAudio  // Speaker output (what the Mac plays)
+    case both         // Mic + system audio mixed together
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .microphone:  return "Microphone"
+        case .systemAudio: return "System Audio (Speaker)"
+        case .both:        return "Microphone + System Audio"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .microphone:
+            return "Transcribe your voice from the microphone."
+        case .systemAudio:
+            return "Transcribe audio playing through your Mac (calls, videos). Requires Screen Recording permission."
+        case .both:
+            return "Transcribe your voice and system audio together — useful for meetings. Requires Screen Recording permission."
+        }
+    }
+
+    /// Whether this source needs ScreenCaptureKit (and Screen Recording permission).
+    var needsSystemAudio: Bool { self != .microphone }
+
+    /// Whether this source needs the microphone.
+    var needsMicrophone: Bool { self != .systemAudio }
+}
+
 /// Permission status for system permissions
 enum PermissionStatus: String {
     case notDetermined
@@ -69,6 +103,19 @@ final class AppState: ObservableObject {
     /// The most recent transcription result
     @Published var lastTranscription: VocaTranscription?
 
+    // MARK: - File Transcription State
+
+    /// Whether a file transcription is currently running.
+    @Published var fileTranscriptionInProgress = false
+    /// Status text shown while a file is being transcribed.
+    @Published var fileTranscriptionStatus: String = ""
+    /// The transcribed text of the most recently processed file.
+    @Published var fileTranscriptionResult: String = ""
+    /// Error message from the last file transcription, if any.
+    @Published var fileTranscriptionError: String?
+    /// Name of the file most recently transcribed.
+    @Published var fileTranscriptionFileName: String = ""
+
     /// Error message to display, if any
     @Published var errorMessage: String?
 
@@ -93,6 +140,22 @@ final class AppState: ObservableObject {
     /// WhisperKit's recommended model for this device
     @Published var deviceRecommendedModel: String?
 
+    /// Active ASR engine, derived from the currently selected model so that
+    /// picking a Parakeet model in the list switches the engine automatically.
+    var activeEngine: AsrEngine {
+        ModelSize(rawValue: selectedModelSize)?.engine ?? .whisper
+    }
+
+    /// Whether Parakeet is supported on this macOS version
+    var isParakeetSupported: Bool {
+        ParakeetAsrService.isMacOSVersionSupported()
+    }
+
+    /// Whether the active engine + settings enable live (streaming) transcription.
+    var isLiveModeActive: Bool {
+        liveTranscriptionEnabled && (activeEngine != .parakeet || isParakeetSupported)
+    }
+
     // MARK: - User Settings (persisted via UserDefaults)
 
     @AppStorage("vocamac.hasCompletedOnboarding") var hasCompletedOnboarding: Bool = false
@@ -100,21 +163,31 @@ final class AppState: ObservableObject {
     @AppStorage("vocamac.hotKeyCode") var hotKeyCode: Int = 61  // Right Option
     @AppStorage("vocamac.doubleTapThreshold") var doubleTapThreshold: Double = 0.4
     @AppStorage("vocamac.silenceThreshold") var silenceThreshold: Double = 0.01
-    @AppStorage("vocamac.silenceDuration") var silenceDuration: Double = 2.0
-    @AppStorage("vocamac.maxRecordingDuration") var maxRecordingDuration: Int = 60
+    @AppStorage("vocamac.silenceDuration") var silenceDuration: Double = 3.0
+    @AppStorage("vocamac.autoStopOnSilenceEnabled") var autoStopOnSilenceEnabled: Bool = true
+
+    /// Safety backstop for recording length. Not user-configurable — VAD/silence
+    /// (or releasing the key in push-to-talk) is the normal way recording ends;
+    /// this only guards against a lost key-up or a runaway session.
+    let maxRecordingSeconds: TimeInterval = 1800  // 30 minutes
     @AppStorage("vocamac.selectedModelSize") var selectedModelSize: String = ModelSize.tiny.rawValue
     @AppStorage("vocamac.selectedLanguage") var selectedLanguage: String = "auto"
+    @AppStorage("vocamac.selectedEngine") var selectedEngine: String = AsrEngine.whisper.rawValue
     @AppStorage("vocamac.launchAtLogin") var launchAtLogin: Bool = false
     @AppStorage("vocamac.preserveClipboard") var preserveClipboard: Bool = true
     @AppStorage("vocamac.soundEffectsEnabled") var soundEffectsEnabled: Bool = true
     @AppStorage("vocamac.showCursorIndicator") var showCursorIndicator: Bool = true
     @AppStorage("vocamac.translationEnabled") var translationEnabled: Bool = false
+    @AppStorage("vocamac.liveTranscriptionEnabled") var liveTranscriptionEnabled: Bool = false
+    @AppStorage("vocamac.audioCaptureSource") var audioCaptureSource: AudioCaptureSource = .microphone
     @AppStorage("vocamac.logLevel") var logLevel: String = "info"
 
     // MARK: - Services
 
     let audioEngine = AudioEngine()
     let whisperService = WhisperService()
+    let parakeetService = ParakeetAsrService()
+    let speechSegmenter = SpeechSegmenter()
     let textInjector = TextInjector()
     let hotKeyManager = HotKeyManager()
     let modelManager = ModelManager()
@@ -124,6 +197,16 @@ final class AppState: ObservableObject {
     // MARK: - Private
 
     private var cancellables = Set<AnyCancellable>()
+
+    /// Whether the current recording is running in live (streaming) mode.
+    private var isLiveSession = false
+
+    /// Whether the current live session uses Silero VAD (vs. the energy fallback).
+    private var liveUsingNeuralVad = false
+
+    /// Tail of the serialized live-chunk transcription chain (keeps segments
+    /// transcribing and injecting strictly in order).
+    private var liveChunkTail: Task<Void, Never>?
 
     /// Timer that periodically polls permissions until all are granted.
     /// Accessibility and Input Monitoring don't have callback-based APIs,
@@ -207,15 +290,9 @@ final class AppState: ObservableObject {
         let recommendation = modelManager.deviceRecommendation()
         deviceRecommendedModel = recommendation.defaultModel
 
-        // Initialize available models list
+        // Initialize available models list (WhisperKit + Parakeet engines)
         availableModels = ModelSize.allCases.map { size in
-            WhisperModelInfo(
-                size: size,
-                filePath: modelManager.modelFolder(for: size),
-                isDownloaded: modelManager.isModelDownloaded(size),
-                isActive: size.rawValue == selectedModelSize,
-                isSupported: modelManager.isModelSupported(size)
-            )
+            makeModelInfo(for: size)
         }
 
         // Setup audio level reporting
@@ -230,6 +307,7 @@ final class AppState: ObservableObject {
         audioEngine.onSilenceDetected = { [weak self] in
             Task { @MainActor in
                 guard let self = self else { return }
+                guard self.autoStopOnSilenceEnabled else { return }  // disabled → never auto-stop
                 if self.activationMode == .doubleTapToggle && self.isRecording {
                     VocaLogger.info(.appState, "Silence detected — auto-stopping recording (double-tap mode)")
                     await self.stopRecordingAndTranscribe()
@@ -237,15 +315,14 @@ final class AppState: ObservableObject {
             }
         }
 
-        // Setup max recording duration callback.
-        // AudioEngine fires this when the recording reaches maxRecordingDuration.
-        // This is the primary duration limit — the HotKeyManager safety timer
-        // (maxRecordingDuration + 5s) acts as a backstop in case this callback
-        // fails or the key-up event is lost entirely.
+        // Setup max recording duration callback — a safety backstop only.
+        // AudioEngine fires this when a recording reaches maxRecordingSeconds.
+        // The HotKeyManager safety timer (maxRecordingSeconds + 5s) is a further
+        // backstop in case this callback fails or a key-up event is lost.
         audioEngine.onMaxDurationReached = { [weak self] in
             Task { @MainActor in
                 guard let self = self, self.isRecording else { return }
-                VocaLogger.info(.appState, "Max recording duration (\(self.maxRecordingDuration)s) reached — auto-stopping")
+                VocaLogger.info(.appState, "Max recording duration (\(Int(self.maxRecordingSeconds))s) reached — auto-stopping")
                 await self.stopRecordingAndTranscribe()
             }
         }
@@ -307,7 +384,7 @@ final class AppState: ObservableObject {
                         keyCode: self.hotKeyCode,
                         mode: self.activationMode,
                         doubleTapThreshold: self.doubleTapThreshold,
-                        safetyTimeout: Double(self.maxRecordingDuration) + 5.0
+                        safetyTimeout: self.maxRecordingSeconds + 5.0
                     )
                     VocaLogger.info(.appState, "Hotkey listener started after permission grant")
                 }
@@ -438,7 +515,7 @@ final class AppState: ObservableObject {
             VocaLogger.warning(.appState, "startRecording called in non-idle state: \(appStatus.rawValue) — ignoring")
             return
         }
-        guard micPermission == .granted else {
+        if audioCaptureSource.needsMicrophone && micPermission != .granted {
             errorMessage = "Microphone permission is required. Please grant access in System Settings."
             appStatus = .error
             return
@@ -453,18 +530,159 @@ final class AppState: ObservableObject {
             cursorOverlay.show()
         }
 
+        // Decide whether this session runs live (streaming) transcription.
+        isLiveSession = isLiveModeActive
+        await setupLivePipeline()
+
+        // setupLivePipeline can suspend (loading the neural VAD). If the user
+        // released/toggled to stop during that suspension, a stop already ran —
+        // don't start the mic (it would run with no way to stop it).
+        guard isRecording, appStatus == .recording else {
+            VocaLogger.info(.appState, "Recording cancelled during live setup — aborting start")
+            await teardownLivePipeline()
+            cursorOverlay.hide()
+            return
+        }
+
         // Start recording immediately for instant responsiveness.
         // The start sound is played concurrently — any brief bleed into the
         // mic buffer is negligible and handled well by WhisperKit's noise model.
+        // When auto-stop is disabled, use an effectively infinite silence window
+        // so the recording never stops on silence (double-tap toggles it off).
+        let effectiveSilenceDuration = autoStopOnSilenceEnabled ? silenceDuration : .greatestFiniteMagnitude
+        VocaLogger.info(.appState, "Recording — silence auto-stop: \(autoStopOnSilenceEnabled ? "\(silenceDuration)s" : "off")")
+
         audioEngine.startRecording(
             silenceThreshold: Float(silenceThreshold),
-            silenceDuration: silenceDuration,
-            maxDuration: TimeInterval(maxRecordingDuration)
+            silenceDuration: effectiveSilenceDuration,
+            maxDuration: maxRecordingSeconds,
+            liveMode: isLiveSession,
+            source: audioCaptureSource
         )
 
         // Play start sound after mic is active (fire-and-forget)
         if soundEffectsEnabled {
             soundManager.playStartSound()
+        }
+    }
+
+    // MARK: - Live Transcription Pipeline
+
+    /// Configure audio callbacks for live mode. Both engines use VAD-gated
+    /// chunking: each complete phrase (bounded by a short silence gap, plus the
+    /// final segment flushed at stop) is transcribed once and injected.
+    ///
+    /// This replaces Parakeet's sliding-window streaming for push-to-talk, which
+    /// re-decodes overlapping windows and produced duplicated/reordered text on
+    /// short utterances. Transcribing whole phrases once is accurate and has no
+    /// overlap artifacts, at the cost of text appearing per-pause rather than
+    /// word-by-word.
+    private func setupLivePipeline() async {
+        // Clear any stale live callbacks first.
+        audioEngine.onLiveBuffer = nil
+        audioEngine.onSpeechSegment = nil
+        liveChunkTail = nil
+        liveUsingNeuralVad = false
+
+        guard isLiveSession else { return }
+
+        // Preferred: Silero neural VAD — distinguishes speech from steady noise
+        // (e.g. a ceiling fan), which an energy threshold cannot. Only use it if
+        // the model is already loaded, so we never block mic start (and lose the
+        // first words) while it downloads. If not ready, warm it up in the
+        // background and use the energy fallback for this session.
+        if SpeechSegmenter.isSupported() {
+            if speechSegmenter.isReady {
+                do {
+                    try await speechSegmenter.start { [weak self] samples in
+                        Task { @MainActor in self?.enqueueLiveChunk(samples) }
+                    }
+                    audioEngine.onLiveBuffer = { [weak self] buffer in
+                        self?.speechSegmenter.append(buffer)
+                    }
+                    liveUsingNeuralVad = true
+                    VocaLogger.info(.appState, "Live \(activeEngine.displayName) via Silero VAD")
+                    return
+                } catch {
+                    VocaLogger.warning(.appState, "Silero VAD failed (\(error.localizedDescription)) — using energy VAD")
+                }
+            } else {
+                Task { try? await speechSegmenter.prepare() }  // warm up for next time
+                VocaLogger.info(.appState, "Silero VAD warming up — using energy VAD this session")
+            }
+        }
+
+        // Fallback: adaptive energy-based segmentation in AudioEngine.
+        audioEngine.onSpeechSegment = { [weak self] samples in
+            Task { @MainActor in self?.enqueueLiveChunk(samples) }
+        }
+        VocaLogger.info(.appState, "Live \(activeEngine.displayName) via energy VAD")
+    }
+
+    /// Chain live chunks so they transcribe and inject strictly in order.
+    private func enqueueLiveChunk(_ samples: [Float]) {
+        let previous = liveChunkTail
+        liveChunkTail = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            await self?.transcribeLiveChunk(samples)
+        }
+    }
+
+    /// Transcribe a single VAD-gated speech segment with the active engine.
+    private func transcribeLiveChunk(_ samples: [Float]) async {
+        guard !samples.isEmpty else { return }
+        do {
+            let language = selectedLanguage == "auto" ? nil : selectedLanguage
+            let result: VocaTranscription
+            switch activeEngine {
+            case .whisper:
+                result = try await whisperService.transcribe(
+                    audioData: samples, language: language, translate: translationEnabled
+                )
+            case .parakeet:
+                result = try await parakeetService.transcribe(
+                    audioData: samples, language: language, translate: translationEnabled
+                )
+            }
+            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { injectLiveText(text + " ") }
+        } catch {
+            VocaLogger.error(.appState, "Live chunk transcription failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Inject incremental live text at the cursor.
+    private func injectLiveText(_ text: String) {
+        guard !text.isEmpty else { return }
+        textInjector.inject(text: text, preserveClipboard: self.preserveClipboard)
+    }
+
+    /// Tear down live callbacks, drain any in-flight mid-stream chunks, then
+    /// transcribe the final trailing phrase (captured deterministically by the
+    /// audio engine at stop) so it's injected before we go idle.
+    private func teardownLivePipeline() async {
+        audioEngine.onSpeechSegment = nil
+        audioEngine.onLiveBuffer = nil
+        guard isLiveSession else { return }
+        isLiveSession = false
+
+        // Neural VAD path: flush the segmenter to get any trailing phrase, then
+        // drain in-order. Energy path: the trailing phrase comes from AudioEngine.
+        let finalSegment: [Float]?
+        if liveUsingNeuralVad {
+            finalSegment = await speechSegmenter.finish()
+        } else {
+            finalSegment = audioEngine.finalLiveSegment
+        }
+        liveUsingNeuralVad = false
+
+        // Drain mid-stream chunks (those emitted at pauses during the hold).
+        await liveChunkTail?.value
+        liveChunkTail = nil
+
+        // Then the final phrase that had no closing silence gap, in order.
+        if let finalSegment = finalSegment, !finalSegment.isEmpty {
+            await transcribeLiveChunk(finalSegment)
         }
     }
 
@@ -474,6 +692,7 @@ final class AppState: ObservableObject {
         // isRecording and appStatus may be out of sync).
         guard isRecording || appStatus == .recording else { return }
 
+        let wasLive = isLiveSession
         let audioData = audioEngine.stopRecording()
         isRecording = false
         audioLevel = 0.0
@@ -487,6 +706,16 @@ final class AppState: ObservableObject {
         // Keeps the overlay visible so the user knows text is on its way
         cursorOverlay.transitionToProcessing()
 
+        // Live mode: text was injected incrementally as the user spoke.
+        // Finish the stream, inject any trailing text, and we're done.
+        if wasLive {
+            appStatus = .processing
+            await teardownLivePipeline()
+            cursorOverlay.hide()
+            appStatus = .idle
+            return
+        }
+
         guard !audioData.isEmpty else {
             cursorOverlay.hide()
             appStatus = .idle
@@ -497,11 +726,22 @@ final class AppState: ObservableObject {
 
         do {
             let language = selectedLanguage == "auto" ? nil : selectedLanguage
-            let result = try await whisperService.transcribe(
-                audioData: audioData,
-                language: language,
-                translate: translationEnabled
-            )
+            let result: VocaTranscription
+
+            switch activeEngine {
+            case .whisper:
+                result = try await whisperService.transcribe(
+                    audioData: audioData,
+                    language: language,
+                    translate: translationEnabled
+                )
+            case .parakeet:
+                result = try await parakeetService.transcribe(
+                    audioData: audioData,
+                    language: language,
+                    translate: translationEnabled
+                )
+            }
 
             lastTranscription = result
 
@@ -537,7 +777,35 @@ final class AppState: ObservableObject {
 
     // MARK: - Model Management
 
+    /// Build a WhisperModelInfo with engine-aware download/support status.
+    private func makeModelInfo(for size: ModelSize) -> WhisperModelInfo {
+        switch size.engine {
+        case .whisper:
+            return WhisperModelInfo(
+                size: size,
+                filePath: modelManager.modelFolder(for: size),
+                isDownloaded: modelManager.isModelDownloaded(size),
+                isActive: size.rawValue == selectedModelSize,
+                isSupported: modelManager.isModelSupported(size)
+            )
+        case .parakeet:
+            return WhisperModelInfo(
+                size: size,
+                filePath: nil,
+                isDownloaded: ParakeetAsrService.areModelsDownloaded(),
+                isActive: size.rawValue == selectedModelSize,
+                isSupported: isParakeetSupported
+            )
+        }
+    }
+
     func loadModel(_ size: ModelSize? = nil) async {
+        // Parakeet models are managed by FluidAudio, not WhisperKit.
+        if let size = size, size.engine == .parakeet {
+            await loadParakeetModel(size)
+            return
+        }
+
         let modelName: String?
         if let size = size {
             modelName = modelManager.whisperKitModelName(for: size)
@@ -626,7 +894,57 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Load a Parakeet model via FluidAudio (download-if-needed + load).
+    private func loadParakeetModel(_ size: ModelSize) async {
+        guard isParakeetSupported else {
+            errorMessage = "Parakeet requires macOS \(ParakeetAsrService.requiredMacOSVersion())."
+            return
+        }
+
+        if let idx = availableModels.firstIndex(where: { $0.size == size }) {
+            availableModels[idx].isLoading = true
+            availableModels[idx].loadingStatus = "Preparing…"
+        }
+
+        do {
+            try await parakeetService.downloadAndLoadModel { [weak self] progress in
+                Task { @MainActor in
+                    guard let self = self,
+                          let idx = self.availableModels.firstIndex(where: { $0.size == size }) else { return }
+                    self.availableModels[idx].loadingStatus = progress < 1.0
+                        ? "Downloading model… (\(Int(progress * 100))%)"
+                        : "Compiling neural engine…"
+                }
+            }
+
+            selectedModelSize = size.rawValue
+            for i in availableModels.indices {
+                let matches = availableModels[i].size == size
+                availableModels[i].isActive = matches
+                availableModels[i].isLoading = false
+                availableModels[i].loadingStatus = "Loading…"
+                if matches {
+                    availableModels[i].isDownloaded = true
+                    currentModel = availableModels[i]
+                }
+            }
+            VocaLogger.info(.appState, "Parakeet model ready: \(size.displayName)")
+        } catch {
+            if let idx = availableModels.firstIndex(where: { $0.size == size }) {
+                availableModels[idx].isLoading = false
+            }
+            errorMessage = "Failed to load Parakeet model: \(error.localizedDescription)"
+            VocaLogger.error(.appState, "Failed to load Parakeet model: \(error.localizedDescription)")
+        }
+    }
+
     func downloadModel(_ size: ModelSize) async {
+        // Parakeet download is handled together with load by FluidAudio.
+        if size.engine == .parakeet {
+            await loadParakeetModel(size)
+            return
+        }
+
         guard let index = availableModels.firstIndex(where: { $0.size == size }) else { return }
 
         availableModels[index].downloadProgress = 0.0
@@ -663,9 +981,69 @@ final class AppState: ObservableObject {
     private func refreshModelStatuses() {
         for i in availableModels.indices {
             let size = availableModels[i].size
-            availableModels[i].isDownloaded = modelManager.isModelDownloaded(size)
             availableModels[i].downloadProgress = nil
-            availableModels[i].filePath = modelManager.modelFolder(for: size)
+            switch size.engine {
+            case .whisper:
+                availableModels[i].isDownloaded = modelManager.isModelDownloaded(size)
+                availableModels[i].filePath = modelManager.modelFolder(for: size)
+            case .parakeet:
+                availableModels[i].isDownloaded = ParakeetAsrService.areModelsDownloaded()
+            }
+        }
+    }
+
+    // MARK: - File Transcription
+
+    /// Transcribe an audio or video file with the chosen model.
+    /// Loads the model first if it isn't already active (this also makes it the
+    /// active model for dictation). Handles any AVFoundation-supported format.
+    func transcribeFile(url: URL, using size: ModelSize) async {
+        fileTranscriptionInProgress = true
+        fileTranscriptionError = nil
+        fileTranscriptionResult = ""
+        fileTranscriptionFileName = url.lastPathComponent
+        fileTranscriptionStatus = "Reading file…"
+
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            fileTranscriptionInProgress = false
+            fileTranscriptionStatus = ""
+        }
+
+        do {
+            let samples = try await AudioFileLoader.loadSamples(from: url)
+
+            // Ensure the requested model is loaded before transcribing.
+            let engineLoaded = size.engine == .whisper ? whisperService.isModelLoaded : parakeetService.isModelLoaded
+            if selectedModelSize != size.rawValue || !engineLoaded {
+                fileTranscriptionStatus = "Loading \(size.displayName)…"
+                await loadModel(size)
+            }
+
+            fileTranscriptionStatus = "Transcribing…"
+            let language = selectedLanguage == "auto" ? nil : selectedLanguage
+            let result: VocaTranscription
+            switch size.engine {
+            case .whisper:
+                result = try await whisperService.transcribe(
+                    audioData: samples, language: language, translate: translationEnabled
+                )
+            case .parakeet:
+                result = try await parakeetService.transcribe(
+                    audioData: samples, language: language, translate: translationEnabled
+                )
+            }
+
+            fileTranscriptionResult = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastTranscription = result
+            if fileTranscriptionResult.isEmpty {
+                fileTranscriptionError = "No speech detected in the file."
+            }
+            VocaLogger.info(.appState, "File transcription complete: \(url.lastPathComponent)")
+        } catch {
+            fileTranscriptionError = error.localizedDescription
+            VocaLogger.error(.appState, "File transcription failed: \(error.localizedDescription)")
         }
     }
 
@@ -699,14 +1077,21 @@ final class AppState: ObservableObject {
         // which provides no progress callbacks and may pick a different model.
         let preferredSize = ModelSize(rawValue: selectedModelSize) ?? .tiny
 
-        if !modelManager.isModelDownloaded(preferredSize) {
-            VocaLogger.info(.appState, "Preferred model \(preferredSize.displayName) not downloaded — downloading now...")
-            await downloadModel(preferredSize)
-        }
+        if preferredSize.engine == .parakeet {
+            // loadParakeetModel downloads-if-needed and loads in one step.
+            VocaLogger.info(.appState, "Loading Parakeet model: \(preferredSize.displayName)...")
+            await loadModel(preferredSize)
+            NSLog("[AppState] Parakeet model loaded: %@", parakeetService.loadedModelName ?? "none")
+        } else {
+            if !modelManager.isModelDownloaded(preferredSize) {
+                VocaLogger.info(.appState, "Preferred model \(preferredSize.displayName) not downloaded — downloading now...")
+                await downloadModel(preferredSize)
+            }
 
-        VocaLogger.info(.appState, "Loading model: \(preferredSize.displayName)...")
-        await loadModel(preferredSize)
-        NSLog("[AppState] Model loaded: %@", whisperService.loadedModelName ?? "none")
+            VocaLogger.info(.appState, "Loading model: \(preferredSize.displayName)...")
+            await loadModel(preferredSize)
+            NSLog("[AppState] Model loaded: %@", whisperService.loadedModelName ?? "none")
+        }
 
         // 4. Always attempt to start hotkey listener
         // The event tap creation itself will fail if permissions aren't granted,
@@ -716,12 +1101,19 @@ final class AppState: ObservableObject {
             keyCode: hotKeyCode,
             mode: activationMode,
             doubleTapThreshold: doubleTapThreshold,
-            safetyTimeout: Double(maxRecordingDuration) + 5.0
+            safetyTimeout: maxRecordingSeconds + 5.0
         )
         if hotKeyManager.isListening {
             VocaLogger.info(.appState, "Hotkey listener active (keyCode=\(hotKeyCode), mode=\(activationMode.rawValue))")
         } else {
             VocaLogger.warning(.appState, "Hotkey listener failed to start. Check Accessibility & Input Monitoring permissions.")
+        }
+
+        // Prewarm the neural VAD model so the first live recording uses it
+        // immediately (rather than falling back to energy VAD while it loads).
+        if liveTranscriptionEnabled && SpeechSegmenter.isSupported() {
+            let segmenter = speechSegmenter
+            Task.detached { try? await segmenter.prepare() }
         }
 
         VocaLogger.info(.appState, "Startup complete!")

@@ -6,7 +6,9 @@ import PackageDescription
 let package = Package(
     name: "VocaMac",
     platforms: [
-        .macOS(.v13)
+        // macOS 14 (Sonoma) minimum: FluidAudio's Parakeet CoreML pipeline
+        // requires macOS 14+, and SPM links dependency platforms package-wide.
+        .macOS(.v14)
     ],
     products: [
         .executable(
@@ -18,6 +20,9 @@ let package = Package(
         // WhisperKit — local, on-device speech-to-text powered by CoreML
         // https://github.com/argmaxinc/WhisperKit
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.9.4"),
+        // FluidAudio — native CoreML Parakeet TDT v3 ASR + streaming + Silero VAD.
+        // https://github.com/FluidInference/FluidAudio
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.13.6"),
     ],
     targets: [
         // Main application target
@@ -25,6 +30,7 @@ let package = Package(
             name: "VocaMac",
             dependencies: [
                 .product(name: "WhisperKit", package: "WhisperKit"),
+                .product(name: "FluidAudio", package: "FluidAudio"),
             ],
             path: "Sources/VocaMac",
             resources: [

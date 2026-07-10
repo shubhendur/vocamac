@@ -5,7 +5,7 @@
 VocaMac is a **native macOS menu bar application** for local voice-to-text dictation, built with **Swift 5.9+** and **SwiftUI**. It uses **WhisperKit** (CoreML-based) for on-device speech recognition. The project also includes a **static marketing website** (`web/`) deployed to GitHub Pages at [vocamac.com](https://vocamac.com).
 
 - **License:** AGPL-3.0
-- **Minimum target:** macOS 13 (Ventura)
+- **Minimum target:** macOS 14 (Sonoma) — raised from 13 because FluidAudio's Parakeet CoreML pipeline requires macOS 14+
 - **Build system:** Swift Package Manager
 - **CI:** GitHub Actions (`.github/workflows/ci.yml`)
 - **Website deployment:** GitHub Pages via release trigger (`.github/workflows/deploy-website.yml`)

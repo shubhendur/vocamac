@@ -10,7 +10,7 @@
   
 [![Build & Test](https://github.com/jatinkrmalik/vocamac/actions/workflows/ci.yml/badge.svg)](https://github.com/jatinkrmalik/vocamac/actions/workflows/ci.yml)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-[![Platform: macOS](https://img.shields.io/badge/Platform-macOS%2013%2B-lightgrey.svg)](https://github.com/jatinkrmalik/vocamac)
+[![Platform: macOS](https://img.shields.io/badge/Platform-macOS%2014%2B-lightgrey.svg)](https://github.com/jatinkrmalik/vocamac)
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-orange.svg)](https://swift.org)
 [![Release](https://img.shields.io/github/v/release/jatinkrmalik/vocamac?include_prereleases&label=Release)](https://github.com/jatinkrmalik/vocamac/releases)
 
@@ -36,10 +36,46 @@ Speak. It types. 100% offline, open-source voice-to-text for macOS - powered by 
 - **⌨️ System-Wide Text Injection** - Transcribed text is typed wherever your cursor is: browsers, Slack, VS Code, spreadsheets, terminals - everywhere.
 - **🎯 Push-to-Talk** - Hold a hotkey (default: Right Option) to record. Release to transcribe.
 - **👆 Double-Tap Toggle** - Double-tap the hotkey to start/stop recording.
-- **🧠 Smart Model Selection** - Auto-detects your hardware (Apple Silicon/Intel, RAM) and recommends the best whisper model via WhisperKit.
+- **⚡ Live Transcription** - Each phrase is typed *as you speak*, gated by voice activity detection (VAD) — no waiting until you finish. Works with both engines.
+- **🧠 Two ASR Engines** - Choose **WhisperKit** (OpenAI Whisper) or **Parakeet TDT v3** (NVIDIA, via FluidAudio) — both run on-device on the Apple Neural Engine.
+- **🎧 Flexible Capture Source** - Transcribe your **microphone**, your Mac's **system audio** (speaker output), or **both mixed together** — ideal for meetings and calls.
+- **📂 File Transcription** - Transcribe existing audio or video files (mp3, m4a, wav, mov, mp4, and more) — pick a model, choose a file, copy the result.
+- **🧠 Smart Model Selection** - Auto-detects your hardware (Apple Silicon, RAM) and recommends the best Whisper model.
 - **⚡ Native Apple Acceleration** - CoreML + Metal + Neural Engine acceleration on Apple Silicon. No manual setup.
-- **📊 Visual Feedback** - Menu bar icon changes color during recording and processing. Audio level indicator shows input.
-- **⚙️ Configurable** - Choose hotkeys, models, languages, silence detection thresholds, and more.
+- **📊 Visual Feedback** - Menu bar icon changes color during recording and processing. Audio level indicator and a floating mic indicator near your cursor.
+- **⚙️ Configurable** - Choose hotkeys, engines, models, languages, capture source, silence detection thresholds, and more.
+
+---
+
+## 🧩 Feature Guide
+
+### Dictation modes
+- **Push-to-Talk** — hold the hotkey (default: Right Option), speak, release. Text is transcribed and typed at your cursor.
+- **Double-Tap Toggle** — double-tap the hotkey to start; double-tap again (or pause) to stop.
+
+### ⚡ Live transcription
+Enable **Settings → General → Live Transcription** to have each phrase typed as you speak, instead of all at once when you finish. Both engines use **VAD-gated chunking**: when you pause briefly, the phrase you just spoke is transcribed and typed at your cursor, then dictation continues. This keeps text accurate (each phrase is transcribed once, with full context) with no duplication.
+
+Speech boundaries are detected with **Silero neural VAD** (via FluidAudio), which recognizes *speech* rather than *loudness* — so it works reliably in noisy rooms (ceiling fans, AC, background hum) where a simple volume threshold would fail. If the VAD model isn't available, it falls back to an adaptive energy detector that calibrates to the ambient noise floor.
+
+### 🧠 ASR engines & models
+Pick a model in **Settings → Models**; the engine follows your choice:
+
+| Engine | Models | Best for |
+|---|---|---|
+| **WhisperKit** (OpenAI) | Tiny · Base · Small · Medium · Large v3 | Broad language coverage, tunable size/quality |
+| **Parakeet TDT v3** (NVIDIA) | Parakeet TDT v3 | Fast, accurate, **native live streaming** on Apple Silicon |
+
+Models download from HuggingFace on first use and are cached locally.
+
+### 🎧 Capture source
+Choose what to transcribe in **Settings → Audio → Capture Source**:
+- **Microphone** — your voice (default).
+- **System Audio (Speaker)** — whatever your Mac is playing (calls, videos). Requires **Screen Recording** permission.
+- **Microphone + System Audio** — both mixed together, great for capturing an entire meeting.
+
+### 📂 Transcribe a file
+In **Settings → Models → Transcribe a File**, pick a model and choose any supported audio **or video** file. VocaMac decodes it (via AVFoundation), transcribes it, and shows the text with a one-click **Copy** button. Works with mp3, m4a, wav, aac, caf, mov, mp4, m4v, and more — including the audio track of a video.
 
 ---
 
@@ -103,7 +139,7 @@ Same accuracy, dramatically better Apple platform integration.
 
 ## 📋 Requirements
 
-- **macOS 13 (Ventura)** or later
+- **macOS 14 (Sonoma)** or later
 - **Apple Silicon** (M1/M2/M3/M4)
 - **Xcode 15+** or Swift 5.9+ (only for building from source)
 
@@ -116,6 +152,7 @@ VocaMac requires three macOS permissions:
 | **Microphone** | Capture your voice for transcription |
 | **Accessibility** | Global hotkeys and text injection into apps |
 | **Input Monitoring** | Detect hotkey presses system-wide |
+| **Screen Recording** | Only if you enable the System Audio / Both capture source (to record speaker output) |
 
 > **Note:** After granting Input Monitoring, a restart of VocaMac is required for it to take effect.
 
@@ -257,7 +294,7 @@ For detailed documentation, see:
 ### Prerequisites
 
 - **Xcode 15+** or Swift 5.9+ toolchain
-- **macOS 13+**
+- **macOS 14+**
 
 ### Project Structure
 
@@ -378,7 +415,7 @@ Each platform uses native technologies for the best possible integration, while 
 
 - **Permissions reset on rebuild**: Accessibility and Input Monitoring permissions reset on every rebuild (see below).
 - **First launch requires internet**: WhisperKit downloads the speech recognition model on first run. All subsequent launches work fully offline.
-- **macOS only**: Requires macOS 13 (Ventura) or later.
+- **macOS only**: Requires macOS 14 (Sonoma) or later.
 
 ### Why Do Permissions Reset on Every Rebuild?
 

@@ -105,7 +105,11 @@ final class OnboardingWindowManager: ObservableObject {
             object: window,
             queue: .main
         ) { [weak self] _ in
-            self?.onboardingWindow = nil
+            // The observer is delivered on the main queue, so it is safe to
+            // assume main-actor isolation here.
+            MainActor.assumeIsolated {
+                self?.onboardingWindow = nil
+            }
             // Hide from dock when onboarding closes
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 NSApp.setActivationPolicy(.accessory)
@@ -173,7 +177,10 @@ struct VocaMacApp: App {
             object: nil,
             queue: .main
         ) { [self] _ in
-            self.onboardingManager.open(appState: self.appState, force: true)
+            // Delivered on the main queue → safe to assume main-actor isolation.
+            MainActor.assumeIsolated {
+                self.onboardingManager.open(appState: self.appState, force: true)
+            }
         }
 
         // Show onboarding on first launch

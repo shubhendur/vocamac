@@ -5,17 +5,55 @@
 
 import Foundation
 
+// MARK: - AsrEngine
+
+/// ASR engine type
+enum AsrEngine: String, CaseIterable, Codable, Identifiable {
+    case whisper
+    case parakeet
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .whisper:  return "WhisperKit (OpenAI)"
+        case .parakeet: return "Parakeet TDT (NVIDIA)"
+        }
+    }
+
+    /// Whether this engine supports true live/streaming transcription natively.
+    /// Parakeet streams via FluidAudio's SlidingWindowAsrManager; WhisperKit is
+    /// batch-only, so its "live" mode is emulated via VAD-gated chunking.
+    var hasNativeStreaming: Bool {
+        switch self {
+        case .whisper:  return false
+        case .parakeet: return true
+        }
+    }
+}
+
 // MARK: - ModelSize
 
-/// Whisper model size variants with their properties
+/// ASR model size variants with their properties
 enum ModelSize: String, CaseIterable, Codable, Identifiable {
     case tiny     = "tiny"
     case base     = "base"
     case small    = "small"
     case medium   = "medium"
     case largeV3  = "large-v3"
+    case parakeetV3 = "parakeet-tdt-v3"
 
     var id: String { rawValue }
+
+    /// Which ASR engine this model belongs to
+    var engine: AsrEngine {
+        switch self {
+        case .tiny, .base, .small, .medium, .largeV3:
+            return .whisper
+        case .parakeetV3:
+            return .parakeet
+        }
+    }
 
     /// Human-readable display name
     var displayName: String {
@@ -25,6 +63,7 @@ enum ModelSize: String, CaseIterable, Codable, Identifiable {
         case .small:   return "Small"
         case .medium:  return "Medium"
         case .largeV3: return "Large v3 (Best Quality)"
+        case .parakeetV3: return "Parakeet TDT v3 (Fast · Live)"
         }
     }
 
@@ -36,6 +75,7 @@ enum ModelSize: String, CaseIterable, Codable, Identifiable {
         case .small:   return 466_000_000
         case .medium:  return 1_500_000_000
         case .largeV3: return 3_100_000_000
+        case .parakeetV3: return 2_400_000_000
         }
     }
 
@@ -54,6 +94,7 @@ enum ModelSize: String, CaseIterable, Codable, Identifiable {
         case .small:   return 2.0
         case .medium:  return 5.0
         case .largeV3: return 10.0
+        case .parakeetV3: return 3.0
         }
     }
 
@@ -65,6 +106,7 @@ enum ModelSize: String, CaseIterable, Codable, Identifiable {
         case .small:   return 4
         case .medium:  return 8
         case .largeV3: return 16
+        case .parakeetV3: return 2
         }
     }
 
@@ -76,6 +118,7 @@ enum ModelSize: String, CaseIterable, Codable, Identifiable {
         case .small:   return "Great"
         case .medium:  return "Excellent"
         case .largeV3: return "Best"
+        case .parakeetV3: return "Excellent"
         }
     }
 }
