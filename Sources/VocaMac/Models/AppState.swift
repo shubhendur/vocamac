@@ -164,7 +164,7 @@ final class AppState: ObservableObject {
     @AppStorage("vocamac.doubleTapThreshold") var doubleTapThreshold: Double = 0.4
     @AppStorage("vocamac.silenceThreshold") var silenceThreshold: Double = 0.01
     @AppStorage("vocamac.silenceDuration") var silenceDuration: Double = 3.0
-    @AppStorage("vocamac.autoStopOnSilenceEnabled") var autoStopOnSilenceEnabled: Bool = true
+    @AppStorage("vocamac.autoStopOnSilenceEnabled") var autoStopOnSilenceEnabled: Bool = false
 
     /// Safety backstop for recording length. Not user-configurable — VAD/silence
     /// (or releasing the key in push-to-talk) is the normal way recording ends;
@@ -179,6 +179,7 @@ final class AppState: ObservableObject {
     @AppStorage("vocamac.showCursorIndicator") var showCursorIndicator: Bool = true
     @AppStorage("vocamac.translationEnabled") var translationEnabled: Bool = false
     @AppStorage("vocamac.liveTranscriptionEnabled") var liveTranscriptionEnabled: Bool = false
+    @AppStorage("vocamac.vadBackend") var vadBackend: String = VadBackend.silero.rawValue
     @AppStorage("vocamac.audioCaptureSource") var audioCaptureSource: AudioCaptureSource = .microphone
     @AppStorage("vocamac.logLevel") var logLevel: String = "info"
 
@@ -188,6 +189,12 @@ final class AppState: ObservableObject {
     let whisperService = WhisperService()
     let parakeetService = ParakeetAsrService()
     let speechSegmenter = SpeechSegmenter()
+    let tenVadSegmenter = TenVadSegmenter()
+
+    /// Neural VAD backend that drives live segmentation.
+    var activeSegmenter: SpeechSegmenting {
+        VadBackend(rawValue: vadBackend) == .tenVad ? tenVadSegmenter : speechSegmenter
+    }
     let textInjector = TextInjector()
     let hotKeyManager = HotKeyManager()
     let modelManager = ModelManager()
@@ -308,6 +315,7 @@ final class AppState: ObservableObject {
             Task { @MainActor in
                 guard let self = self else { return }
                 guard self.autoStopOnSilenceEnabled else { return }  // disabled → never auto-stop
+                guard !self.isLiveSession else { return }  // live mode is always continuous
                 if self.activationMode == .doubleTapToggle && self.isRecording {
                     VocaLogger.info(.appState, "Silence detected — auto-stopping recording (double-tap mode)")
                     await self.stopRecordingAndTranscribe()
@@ -549,8 +557,12 @@ final class AppState: ObservableObject {
         // mic buffer is negligible and handled well by WhisperKit's noise model.
         // When auto-stop is disabled, use an effectively infinite silence window
         // so the recording never stops on silence (double-tap toggles it off).
-        let effectiveSilenceDuration = autoStopOnSilenceEnabled ? silenceDuration : .greatestFiniteMagnitude
-        VocaLogger.info(.appState, "Recording — silence auto-stop: \(autoStopOnSilenceEnabled ? "\(silenceDuration)s" : "off")")
+        // Live transcription is inherently continuous — VAD segments phrases and
+        // the user stops explicitly — so auto-stop-on-silence is forced off for
+        // live sessions regardless of the persisted setting.
+        let autoStopActive = autoStopOnSilenceEnabled && !isLiveSession
+        let effectiveSilenceDuration = autoStopActive ? silenceDuration : .greatestFiniteMagnitude
+        VocaLogger.info(.appState, "Recording — silence auto-stop: \(autoStopActive ? "\(silenceDuration)s" : "off")")
 
         audioEngine.startRecording(
             silenceThreshold: Float(silenceThreshold),
@@ -591,24 +603,26 @@ final class AppState: ObservableObject {
         // the model is already loaded, so we never block mic start (and lose the
         // first words) while it downloads. If not ready, warm it up in the
         // background and use the energy fallback for this session.
+        let backend = VadBackend(rawValue: vadBackend) ?? .silero
+        let segmenter = activeSegmenter
         if SpeechSegmenter.isSupported() {
-            if speechSegmenter.isReady {
+            if segmenter.isReady {
                 do {
-                    try await speechSegmenter.start { [weak self] samples in
+                    try await segmenter.start { [weak self] samples in
                         Task { @MainActor in self?.enqueueLiveChunk(samples) }
                     }
-                    audioEngine.onLiveBuffer = { [weak self] buffer in
-                        self?.speechSegmenter.append(buffer)
+                    audioEngine.onLiveBuffer = { [weak segmenter] buffer in
+                        segmenter?.append(buffer)
                     }
                     liveUsingNeuralVad = true
-                    VocaLogger.info(.appState, "Live \(activeEngine.displayName) via Silero VAD")
+                    VocaLogger.info(.appState, "Live \(activeEngine.displayName) via \(backend.displayName) VAD")
                     return
                 } catch {
-                    VocaLogger.warning(.appState, "Silero VAD failed (\(error.localizedDescription)) — using energy VAD")
+                    VocaLogger.warning(.appState, "\(backend.displayName) VAD failed (\(error.localizedDescription)) — using energy VAD")
                 }
             } else {
-                Task { try? await speechSegmenter.prepare() }  // warm up for next time
-                VocaLogger.info(.appState, "Silero VAD warming up — using energy VAD this session")
+                Task { try? await segmenter.prepare() }  // warm up for next time
+                VocaLogger.info(.appState, "\(backend.displayName) VAD warming up — using energy VAD this session")
             }
         }
 
@@ -670,7 +684,7 @@ final class AppState: ObservableObject {
         // drain in-order. Energy path: the trailing phrase comes from AudioEngine.
         let finalSegment: [Float]?
         if liveUsingNeuralVad {
-            finalSegment = await speechSegmenter.finish()
+            finalSegment = await activeSegmenter.finish()
         } else {
             finalSegment = audioEngine.finalLiveSegment
         }
@@ -1112,7 +1126,7 @@ final class AppState: ObservableObject {
         // Prewarm the neural VAD model so the first live recording uses it
         // immediately (rather than falling back to energy VAD while it loads).
         if liveTranscriptionEnabled && SpeechSegmenter.isSupported() {
-            let segmenter = speechSegmenter
+            let segmenter = activeSegmenter
             Task.detached { try? await segmenter.prepare() }
         }
 

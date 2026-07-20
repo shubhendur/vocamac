@@ -31,6 +31,7 @@ let package = Package(
             dependencies: [
                 .product(name: "WhisperKit", package: "WhisperKit"),
                 .product(name: "FluidAudio", package: "FluidAudio"),
+                "TenVad",
             ],
             path: "Sources/VocaMac",
             resources: [
@@ -39,6 +40,14 @@ let package = Package(
             swiftSettings: [
                 .unsafeFlags(["-parse-as-library"])
             ]
+        ),
+        // ten-vad — Agora's lightweight neural VAD, prebuilt macOS framework
+        // (arm64 + x86_64). Apache-2.0 with additional Agora conditions; see
+        // Frameworks/ten_vad.xcframework/LICENSE. Selectable as an alternative
+        // VAD backend to Silero via Settings.
+        .binaryTarget(
+            name: "TenVad",
+            path: "Frameworks/ten_vad.xcframework"
         ),
         // Test target
         .testTarget(

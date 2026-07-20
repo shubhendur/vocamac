@@ -159,6 +159,18 @@ struct GeneralSettingsTab: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
+
+                if appState.liveTranscriptionEnabled {
+                    Picker("Voice detection engine", selection: $appState.vadBackend) {
+                        ForEach(VadBackend.allCases, id: \.rawValue) { backend in
+                            Text(backend.displayName).tag(backend.rawValue)
+                        }
+                    }
+
+                    Text("Silero (via FluidAudio) is the default. ten-vad (Agora) is a lightweight neural VAD with lower transition latency — try it if words are still clipped at phrase boundaries. Powered by ten-vad.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Behavior") {
@@ -616,6 +628,15 @@ struct AudioSettingsTab: View {
     @EnvironmentObject var appState: AppState
     @State private var audioDevices: [AudioDevice] = []
 
+    private var silenceStopHelpText: String {
+        if appState.liveTranscriptionEnabled {
+            return "Auto-stop is off while Live Transcription is on — dictation stays continuous across pauses and phrases are typed as you speak. Stop by releasing the key (push-to-talk) or double-tapping the hotkey (double-tap mode)."
+        }
+        return appState.autoStopOnSilenceEnabled
+            ? "In double-tap mode, recording auto-stops after this duration of silence. In push-to-talk mode, you control when to stop by releasing the key."
+            : "Recording will never stop on its own in double-tap mode — double-tap the hotkey again to stop. (In push-to-talk mode, release the key to stop.)"
+    }
+
     var body: some View {
         Form {
             Section("Silence Detection") {
@@ -633,8 +654,9 @@ struct AudioSettingsTab: View {
                 }
 
                 Toggle("Auto-stop after silence", isOn: $appState.autoStopOnSilenceEnabled)
+                    .disabled(appState.liveTranscriptionEnabled)
 
-                if appState.autoStopOnSilenceEnabled {
+                if appState.autoStopOnSilenceEnabled && !appState.liveTranscriptionEnabled {
                     HStack {
                         Text("Stop after")
                         Slider(
@@ -648,9 +670,7 @@ struct AudioSettingsTab: View {
                     }
                 }
 
-                Text(appState.autoStopOnSilenceEnabled
-                    ? "In double-tap mode, recording auto-stops after this duration of silence. In push-to-talk mode, you control when to stop by releasing the key."
-                    : "Recording will never stop on its own in double-tap mode — double-tap the hotkey again to stop. (In push-to-talk mode, release the key to stop.)")
+                Text(silenceStopHelpText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -60,6 +60,19 @@ find ".build/arm64-apple-macosx/${CONFIG}" -maxdepth 1 -name "*.bundle" | while 
     cp -rf "$bundle" "${APP_DIR}/Contents/Resources/"
 done
 
+# Embed dynamic frameworks (ten-vad). WhisperKit/FluidAudio are statically
+# linked into the binary, but ten_vad.framework is a dynamic library loaded via
+# @rpath at runtime, so it must be copied into Contents/Frameworks and the
+# binary must carry an rpath pointing there.
+BUILT_FW=".build/arm64-apple-macosx/${CONFIG}/ten_vad.framework"
+if [ -d "$BUILT_FW" ]; then
+    mkdir -p "${APP_DIR}/Contents/Frameworks"
+    cp -Rf "$BUILT_FW" "${APP_DIR}/Contents/Frameworks/"
+    # Add the embedded-frameworks rpath (harmless/no-op if already present).
+    install_name_tool -add_rpath "@executable_path/../Frameworks" \
+        "${APP_DIR}/Contents/MacOS/${APP_NAME}" 2>/dev/null || true
+fi
+
 # Copy app icon and compile Asset Catalog
 if [ -f "Sources/VocaMac/Resources/AppIcon.icns" ]; then
     cp -f "Sources/VocaMac/Resources/AppIcon.icns" "${APP_DIR}/Contents/Resources/AppIcon.icns"
@@ -147,6 +160,10 @@ echo "🔏 Code signing (${BUNDLE_ID})..."
 
 # Sign nested bundles first
 find "${APP_DIR}/Contents/Resources" -name "*.bundle" -exec \
+    codesign --force --sign - {} \; 2>/dev/null || true
+
+# Sign embedded frameworks before the app (nested code must be signed first).
+find "${APP_DIR}/Contents/Frameworks" -name "*.framework" -exec \
     codesign --force --sign - {} \; 2>/dev/null || true
 
 # Sign the main app

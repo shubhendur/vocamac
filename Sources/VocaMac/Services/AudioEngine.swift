@@ -57,6 +57,11 @@ final class AudioEngine {
     private let liveSilenceGap: Double = 0.7
     /// Timestamp of the last above-threshold sample within the live segment.
     private var liveLastSpeechTime: Date = Date()
+    /// Rolling buffer of the most recent pre-speech audio (~300ms @16kHz),
+    /// prepended to a segment on speech onset so the leading word isn't clipped
+    /// by energy-detector latency. Mirrors SpeechSegmenter's neural pre-roll.
+    private var livePreRoll: [Float] = []
+    private let livePreRollCapacity = 4800  // 300ms @ 16kHz
 
     /// The trailing speech segment captured at stop (no silence gap closed it).
     /// Read by the caller after `stopRecording()` to transcribe the final phrase.
@@ -173,6 +178,7 @@ final class AudioEngine {
         liveSegment.removeAll(keepingCapacity: true)
         liveSegmentHasSpeech = false
         liveLastSpeechTime = Date()
+        livePreRoll.removeAll(keepingCapacity: true)
         noiseFloor = Float(silenceThreshold)  // re-calibrate ambient each session
         usingMic = source.needsMicrophone
         usingSystemAudio = source.needsSystemAudio
@@ -373,6 +379,11 @@ final class AudioEngine {
                 let frameCount = Int(convertedBuffer.frameLength)
                 let samples = Array(UnsafeBufferPointer(start: channelData[0], count: frameCount))
                 if speaking {
+                    // On onset, seed the segment with retained pre-roll so the
+                    // leading word survives detector latency.
+                    if !liveSegmentHasSpeech {
+                        liveSegment.append(contentsOf: livePreRoll)
+                    }
                     liveSegmentHasSpeech = true
                     liveLastSpeechTime = Date()
                     liveSegment.append(contentsOf: samples)
@@ -385,6 +396,14 @@ final class AudioEngine {
                         liveSegmentHasSpeech = false
                         onSpeechSegment?(segment)
                     }
+                }
+
+                // Maintain the pre-roll ring buffer while idle (no active
+                // segment), retaining only the most recent samples.
+                if !liveSegmentHasSpeech {
+                    livePreRoll.append(contentsOf: samples)
+                    let overflow = livePreRoll.count - livePreRollCapacity
+                    if overflow > 0 { livePreRoll.removeFirst(overflow) }
                 }
             }
         }
