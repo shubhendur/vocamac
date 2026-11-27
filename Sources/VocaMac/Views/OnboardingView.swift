@@ -38,7 +38,7 @@ enum OnboardingStep: Int, CaseIterable, Identifiable {
 /// Main onboarding wizard container
 struct OnboardingView: View {
     @EnvironmentObject var appState: AppState
-    @State private var currentStep: OnboardingStep = .welcome
+    @ViewState private var currentStep: OnboardingStep = .welcome
 
     var body: some View {
         ZStack {
@@ -664,8 +664,8 @@ struct HotkeyConfigStep: View {
 
 struct QuickTestStep: View {
     @EnvironmentObject var appState: AppState
-    @State private var isRecording = false
-    @State private var testResult: String?
+    @ViewState private var isRecording = false
+    @ViewState private var testResult: String?
 
     var body: some View {
         VStack(spacing: 16) {
@@ -878,7 +878,9 @@ extension View {
     }
 }
 
-#if DEBUG
+// #Preview needs Xcode's PreviewsMacros plugin; build with
+// -Xswiftc -DENABLE_PREVIEWS (or set it in Xcode) to include it.
+#if DEBUG && ENABLE_PREVIEWS
 #Preview {
     OnboardingView()
         .environmentObject(AppState())

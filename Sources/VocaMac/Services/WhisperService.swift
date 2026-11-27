@@ -140,7 +140,8 @@ final class WhisperService: @unchecked Sendable {
     func transcribe(
         audioData: [Float],
         language: String? = nil,
-        translate: Bool = false
+        translate: Bool = false,
+        contextPrompt: String? = nil
     ) async throws -> VocaTranscription {
         guard let kit = whisperKit else {
             throw WhisperError.modelNotLoaded
@@ -155,17 +156,43 @@ final class WhisperService: @unchecked Sendable {
 
         let startTime = CFAbsoluteTimeGetCurrent()
 
-        // Configure decoding options — optimized for low latency dictation
-        let options = DecodingOptions(
+        // Decoding options tuned for accuracy on continuous dictation:
+        //  • Temperature fallback (OpenAI's reference recipe): greedy decode
+        //    first; only if the result looks degenerate (repetition loop →
+        //    high compression ratio, or low avg log-prob) is the window
+        //    re-decoded at a higher temperature. Costs nothing on good audio,
+        //    recovers garbled/skipped words on hard audio.
+        //  • noSpeechThreshold: drop windows the model itself thinks are
+        //    non-speech (coughs, door slams) instead of describing them.
+        //  • suppressBlank / skipSpecialTokens: no empty or "<|...|>" output.
+        //  • VAD chunking for clips longer than one 30 s window, so long audio
+        //    is split on silence rather than mid-word.
+        //  • promptTokens: the tail of what was just dictated, so a sentence
+        //    continued across live chunks keeps spelling, casing and context.
+        var options = DecodingOptions(
             task: translate ? .translate : .transcribe,
             language: language,
             temperature: 0.0,
-            temperatureFallbackCount: 0,  // No fallback for speed
+            temperatureIncrementOnFallback: 0.2,
+            temperatureFallbackCount: 2,
             usePrefillPrompt: language != nil,
             detectLanguage: language == nil,
+            skipSpecialTokens: true,
             wordTimestamps: false,
-            chunkingStrategy: nil  // No chunking for short dictation clips
+            suppressBlank: true,
+            compressionRatioThreshold: 2.4,
+            logProbThreshold: -1.0,
+            noSpeechThreshold: 0.6,
+            chunkingStrategy: audioLengthSeconds > 30 ? .vad : nil
         )
+        if let prompt = contextPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !prompt.isEmpty, let tokenizer = kit.tokenizer {
+            // Keep the prompt short: Whisper allows ~224 prompt tokens, and a
+            // long prompt slows decoding and can bias toward repetition.
+            let tokens = tokenizer.encode(text: " " + prompt)
+                .filter { $0 < tokenizer.specialTokens.specialTokenBegin }
+            options.promptTokens = Array(tokens.suffix(64))
+        }
 
         do {
             let results = try await kit.transcribe(

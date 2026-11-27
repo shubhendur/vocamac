@@ -200,8 +200,9 @@ Keep dependencies minimal. This app values being lightweight and self-contained.
 
 - **Entitlements** (`VocaMac.entitlements`): App uses microphone access and accessibility APIs
 - **LSUIElement:** App runs as a menu bar agent (no dock icon)
-- **Code signing:** Ad-hoc signing for development; entitlements must be re-applied on each build
-- **Permissions:** Accessibility and Input Monitoring permissions reset on every rebuild when ad-hoc signed
+- **Code signing:** `build.sh` signs with the local "VocaMac Local Signing" identity if present (create once with `make setup-signing`), else ad-hoc; entitlements are re-applied on each build
+- **Permissions:** With the local identity, Accessibility and Input Monitoring grants persist across rebuilds. With ad-hoc signing they reset on every rebuild (designated requirement = cdhash)
+- **SwiftUI macros:** Use `@ViewState` instead of `@State`, and keep `#Preview` behind `#if DEBUG && ENABLE_PREVIEWS` — the macro plugins only exist with full Xcode, and the project must build with Command Line Tools alone
 - **MenuBarExtra limitations:** The label only renders `Image` or `Text` — custom SwiftUI views like `Canvas` won't appear. Use `NSImage` with `isTemplate = false` for colored menu bar icons.
 
 ---
@@ -211,5 +212,5 @@ Keep dependencies minimal. This app values being lightweight and self-contained.
 1. **MenuBarExtra ignores SwiftUI colors** — Use `NSImage` with `sourceAtop` tinting and `isTemplate = false` for colored states
 2. **`Canvas` doesn't work in menu bar** — It renders in popovers but not in `MenuBarExtra` labels
 3. **Browser caches SVG/PNG aggressively** — When testing website changes, always hard refresh (`Cmd+Shift+R`)
-4. **Accessibility permission resets on rebuild** — Expected with ad-hoc signing; document this for users
+4. **Accessibility permission resets on rebuild** — Only with ad-hoc signing; run `make setup-signing` once. After switching signing, clear stale entries with `tccutil reset Accessibility com.vocamac.app` / `tccutil reset ListenEvent com.vocamac.app`
 5. **WhisperKit model download** — First run requires internet to download the whisper model; all subsequent runs are offline

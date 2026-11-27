@@ -173,6 +173,32 @@ struct GeneralSettingsTab: View {
                 }
             }
 
+            Section("Auto Mic Off") {
+                Toggle("Turn mic off automatically", isOn: $appState.autoMicOffEnabled)
+
+                if appState.autoMicOffEnabled {
+                    Stepper(
+                        value: $appState.autoMicOffSeconds,
+                        in: 5...1800,
+                        step: 5
+                    ) {
+                        HStack {
+                            Text("Turn off after silence of")
+                            Spacer()
+                            TextField("", value: $appState.autoMicOffSeconds, format: .number)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 60)
+                            Text("seconds")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Text("Stops recording and transcribes what was captured once no one has spoken for this many seconds (5–1800). Continuous speech never turns the mic off. Applies to both push-to-talk and double-tap modes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Behavior") {
                 Toggle("Launch at Login", isOn: Binding(
                     get: { appState.launchAtLogin },
@@ -250,8 +276,8 @@ struct ModelSettingsTab: View {
     @StateObject private var processMonitor = ProcessMonitor()
 
     // File transcription state
-    @State private var showFileImporter = false
-    @State private var fileTranscribeModel: ModelSize = .tiny
+    @ViewState private var showFileImporter = false
+    @ViewState private var fileTranscribeModel: ModelSize = .tiny
 
     var body: some View {
         ScrollView {
@@ -626,7 +652,7 @@ struct ModelRow: View {
 
 struct AudioSettingsTab: View {
     @EnvironmentObject var appState: AppState
-    @State private var audioDevices: [AudioDevice] = []
+    @ViewState private var audioDevices: [AudioDevice] = []
 
     private var silenceStopHelpText: String {
         if appState.liveTranscriptionEnabled {

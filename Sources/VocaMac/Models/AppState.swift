@@ -170,6 +170,18 @@ final class AppState: ObservableObject {
     /// (or releasing the key in push-to-talk) is the normal way recording ends;
     /// this only guards against a lost key-up or a runaway session.
     let maxRecordingSeconds: TimeInterval = 1800  // 30 minutes
+
+    /// User-configurable "turn the mic off after N seconds with no speech".
+    /// Measured from the last detected speech, not from recording start, so
+    /// continuous speech never triggers it.
+    @AppStorage("vocamac.autoMicOffEnabled") var autoMicOffEnabled: Bool = false
+    @AppStorage("vocamac.autoMicOffSeconds") var autoMicOffSeconds: Double = 120
+
+    /// Silence (no-speech) time after which the mic turns off, or nil if off.
+    var effectiveAutoMicOffSeconds: TimeInterval? {
+        guard autoMicOffEnabled, autoMicOffSeconds > 0 else { return nil }
+        return min(max(autoMicOffSeconds, 5), maxRecordingSeconds)
+    }
     @AppStorage("vocamac.selectedModelSize") var selectedModelSize: String = ModelSize.tiny.rawValue
     @AppStorage("vocamac.selectedLanguage") var selectedLanguage: String = "auto"
     @AppStorage("vocamac.selectedEngine") var selectedEngine: String = AsrEngine.whisper.rawValue
@@ -214,6 +226,10 @@ final class AppState: ObservableObject {
     /// Tail of the serialized live-chunk transcription chain (keeps segments
     /// transcribing and injecting strictly in order).
     private var liveChunkTail: Task<Void, Never>?
+
+    /// Recent text injected in this live session, passed to Whisper as a
+    /// prompt so each chunk is decoded with the preceding sentence as context.
+    private var liveContext: String = ""
 
     /// Timer that periodically polls permissions until all are granted.
     /// Accessibility and Input Monitoring don't have callback-based APIs,
@@ -330,7 +346,16 @@ final class AppState: ObservableObject {
         audioEngine.onMaxDurationReached = { [weak self] in
             Task { @MainActor in
                 guard let self = self, self.isRecording else { return }
-                VocaLogger.info(.appState, "Max recording duration (\(Int(self.maxRecordingSeconds))s) reached — auto-stopping")
+                VocaLogger.info(.appState, "Max recording duration (\(Int(self.maxRecordingSeconds))s) reached — auto-stopping mic")
+                await self.stopRecordingAndTranscribe()
+            }
+        }
+
+        // Auto mic-off: fires only after the configured time with no speech.
+        audioEngine.onIdleTimeout = { [weak self] in
+            Task { @MainActor in
+                guard let self = self, self.isRecording else { return }
+                VocaLogger.info(.appState, "No speech for \(Int(self.effectiveAutoMicOffSeconds ?? 0))s — auto mic off")
                 await self.stopRecordingAndTranscribe()
             }
         }
@@ -568,6 +593,7 @@ final class AppState: ObservableObject {
             silenceThreshold: Float(silenceThreshold),
             silenceDuration: effectiveSilenceDuration,
             maxDuration: maxRecordingSeconds,
+            idleTimeout: effectiveAutoMicOffSeconds ?? .greatestFiniteMagnitude,
             liveMode: isLiveSession,
             source: audioCaptureSource
         )
@@ -595,6 +621,7 @@ final class AppState: ObservableObject {
         audioEngine.onSpeechSegment = nil
         liveChunkTail = nil
         liveUsingNeuralVad = false
+        liveContext = ""
 
         guard isLiveSession else { return }
 
@@ -651,15 +678,19 @@ final class AppState: ObservableObject {
             switch activeEngine {
             case .whisper:
                 result = try await whisperService.transcribe(
-                    audioData: samples, language: language, translate: translationEnabled
+                    audioData: samples, language: language, translate: translationEnabled,
+                    contextPrompt: liveContext
                 )
             case .parakeet:
                 result = try await parakeetService.transcribe(
                     audioData: samples, language: language, translate: translationEnabled
                 )
             }
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { injectLiveText(text + " ") }
+            let text = TranscriptFilter.removeBracketedAnnotations(result.text)
+            if !text.isEmpty {
+                injectLiveText(text + " ")
+                liveContext = String((liveContext + " " + text).suffix(300))
+            }
         } catch {
             VocaLogger.error(.appState, "Live chunk transcription failed: \(error.localizedDescription)")
         }
@@ -761,7 +792,8 @@ final class AppState: ObservableObject {
 
             // Inject text at cursor position (text is already filtered
             // by WhisperService to remove hallucination tokens like [BLANK_AUDIO])
-            let trimmedText = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Also drop non-speech annotations like "[coughing]", "(door closes)".
+            let trimmedText = TranscriptFilter.removeBracketedAnnotations(result.text)
             if !trimmedText.isEmpty {
                 VocaLogger.debug(.appState, "Injecting text with preserveClipboard=\(self.preserveClipboard)")
                 textInjector.inject(
@@ -1049,7 +1081,7 @@ final class AppState: ObservableObject {
                 )
             }
 
-            fileTranscriptionResult = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            fileTranscriptionResult = TranscriptFilter.removeBracketedAnnotations(result.text)
             lastTranscription = result
             if fileTranscriptionResult.isEmpty {
                 fileTranscriptionError = "No speech detected in the file."

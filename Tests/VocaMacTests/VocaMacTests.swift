@@ -845,3 +845,49 @@ final class WhisperServiceHallucinationTests: XCTestCase {
         XCTAssertEqual(result, "", "Should return empty after filtering and trimming")
     }
 }
+
+// MARK: - TranscriptFilter Tests
+
+final class TranscriptFilterTests: XCTestCase {
+    func testRemovesBracketedSoundCues() {
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("Hello [coughing] world."), "Hello world.")
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("(door closes) Let's begin."), "Let's begin.")
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("{sneezes} okay *laughs* fine"), "okay fine")
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("Send it [music (soft)] now, please."), "Send it now, please.")
+    }
+
+    func testAnnotationOnlyOutputBecomesEmpty() {
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("[BLANK_AUDIO]"), "")
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("[Coughing]."), "")
+    }
+
+    func testPlainTextUnchanged() {
+        XCTAssertEqual(TranscriptFilter.removeBracketedAnnotations("Call me at 5 pm."), "Call me at 5 pm.")
+    }
+}
+
+// MARK: - SegmentationPolicy Tests
+
+final class SegmentationPolicyTests: XCTestCase {
+    func testSplitsAtQuietestPointNearLimit() {
+        var samples = (0..<(31 * 16000)).map { sin(Float($0) * 0.05) * 0.5 }
+        for i in Int(27.5 * 16000)..<Int(27.7 * 16000) { samples[i] = 0 }
+        let cut = SegmentationPolicy.splitIndex(for: samples)
+        let seconds = Double(cut) / 16000
+        XCTAssertGreaterThan(seconds, 27.45 - 2)
+        XCTAssertLessThan(seconds, 28.0)
+        XCTAssertLessThanOrEqual(cut, SegmentationPolicy.maxSegmentSamples)
+    }
+
+    func testAdaptivePauseShrinksAsSegmentGrows() {
+        func cut(_ seg: Double, _ pause: Double) -> Bool {
+            SegmentationPolicy.shouldSoftCut(segmentSamples: Int(seg * 16000),
+                                             trailingSilenceSamples: Int(pause * 16000))
+        }
+        XCTAssertFalse(cut(5, 1.5))    // short phrase waits for the full 2 s
+        XCTAssertTrue(cut(10, 1.0))
+        XCTAssertTrue(cut(18, 0.5))
+        XCTAssertTrue(cut(25, 0.25))   // long monologue cuts at a breath
+        XCTAssertFalse(cut(25, 0.2))
+    }
+}

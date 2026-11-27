@@ -39,6 +39,11 @@ final class AudioEngine {
     private var silenceThreshold: Float = 0.01
     private var silenceDuration: Double = 2.0
     private var maxDuration: TimeInterval = 60.0
+
+    /// Auto mic-off: stop after this many seconds with *no speech*. Continuous
+    /// speech keeps resetting the timer, so it never cuts an active speaker.
+    private var idleTimeout: TimeInterval = .greatestFiniteMagnitude
+    private var idleTimeoutFired = false
     private var recordingStartTime: Date = Date()
 
     // Audio level throttling
@@ -54,7 +59,7 @@ final class AudioEngine {
     /// True once the current live segment has captured any speech above threshold.
     private var liveSegmentHasSpeech = false
     /// Seconds of trailing silence that closes a live speech segment.
-    private let liveSilenceGap: Double = 0.7
+    private let liveSilenceGap: Double = SegmentationPolicy.pauseBeforeTranscribe
     /// Timestamp of the last above-threshold sample within the live segment.
     private var liveLastSpeechTime: Date = Date()
     /// Rolling buffer of the most recent pre-speech audio (~300ms @16kHz),
@@ -106,6 +111,9 @@ final class AudioEngine {
     /// Called when max recording duration is reached
     var onMaxDurationReached: (() -> Void)?
 
+    /// Called once when no speech has been detected for `idleTimeout` seconds.
+    var onIdleTimeout: (() -> Void)?
+
     /// Live mode: called with every converted 16kHz mono buffer as it arrives.
     /// Used to feed FluidAudio's streaming (Parakeet) engine in real time.
     var onLiveBuffer: ((AVAudioPCMBuffer) -> Void)?
@@ -151,6 +159,7 @@ final class AudioEngine {
         silenceThreshold: Float = 0.01,
         silenceDuration: Double = 2.0,
         maxDuration: TimeInterval = 60.0,
+        idleTimeout: TimeInterval = .greatestFiniteMagnitude,
         liveMode: Bool = false,
         source: AudioCaptureSource = .microphone
     ) {
@@ -159,6 +168,8 @@ final class AudioEngine {
         self.silenceThreshold = silenceThreshold
         self.silenceDuration = silenceDuration
         self.maxDuration = maxDuration
+        self.idleTimeout = idleTimeout
+        idleTimeoutFired = false
         self.liveMode = liveMode
         self.captureSource = source
 
@@ -387,10 +398,21 @@ final class AudioEngine {
                     liveSegmentHasSpeech = true
                     liveLastSpeechTime = Date()
                     liveSegment.append(contentsOf: samples)
+                    // Continuous speech: flush at the quietest point near 30 s,
+                    // carrying the remainder forward so nothing is dropped.
+                    if liveSegment.count >= SegmentationPolicy.maxSegmentSamples {
+                        let cut = SegmentationPolicy.splitIndex(for: liveSegment)
+                        let head = Array(liveSegment[..<cut])
+                        liveSegment.removeFirst(cut)
+                        onSpeechSegment?(head)
+                    }
                 } else if liveSegmentHasSpeech {
                     // Keep buffering trailing audio so word tails aren't clipped.
                     liveSegment.append(contentsOf: samples)
-                    if Date().timeIntervalSince(liveLastSpeechTime) >= liveSilenceGap {
+                    let silentFor = Date().timeIntervalSince(liveLastSpeechTime)
+                    let pause = SegmentationPolicy.requiredPause(
+                        segmentSeconds: Double(liveSegment.count) / Double(SegmentationPolicy.sampleRate))
+                    if silentFor >= min(liveSilenceGap, pause) {
                         let segment = liveSegment
                         liveSegment.removeAll(keepingCapacity: true)
                         liveSegmentHasSpeech = false
@@ -426,6 +448,16 @@ final class AudioEngine {
             silenceCallbackFired = true
             DispatchQueue.main.async { [weak self] in
                 self?.onSilenceDetected?()
+            }
+        }
+
+        // Auto mic-off: only after `idleTimeout` seconds without speech.
+        // `lastSoundTime` is refreshed on every speech frame above, so a
+        // speaker who keeps talking never triggers this.
+        if !idleTimeoutFired && Date().timeIntervalSince(lastSoundTime) >= idleTimeout {
+            idleTimeoutFired = true
+            DispatchQueue.main.async { [weak self] in
+                self?.onIdleTimeout?()
             }
         }
     }

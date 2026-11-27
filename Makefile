@@ -1,7 +1,7 @@
 # VocaMac — Makefile
 # Run `make help` for available commands.
 
-.PHONY: build install install-cli dmg test clean run help
+.PHONY: build install install-cli setup-signing dmg test clean run help
 
 ## Build .app bundle in repo root (fast, for development)
 build:
@@ -14,6 +14,10 @@ install:
 ## Install CLI commands (vocamac, vocamac-build) to ~/.local/bin
 install-cli:
 	@./scripts/install.sh --cli
+
+## One-time: create a local signing identity so permissions survive rebuilds
+setup-signing:
+	@./scripts/setup-signing.sh
 
 ## Build DMG for distribution
 dmg:

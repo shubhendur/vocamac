@@ -42,14 +42,19 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
     /// phrase stays open through brief mid-word probability dips.
     static let offsetGap: Float = 0.15
     /// Trailing silence that must elapse before a phrase is closed (hangover).
-    static let hangoverSilence: TimeInterval = 0.7
+    static let hangoverSilence: TimeInterval = SegmentationPolicy.pauseBeforeTranscribe
     /// Minimum real-speech duration to accept a phrase (rejects coughs/clicks).
     static let minSpeechDuration: TimeInterval = 0.2
     /// Audio retained before onset and prepended to each phrase (pre-roll).
-    static let preRollDuration: TimeInterval = 0.3
+    /// Must exceed one Silero chunk (256 ms): the onset is only detected on the
+    /// chunk where probability crosses the threshold, and the soft start of the
+    /// word usually sits in the chunk(s) *before* it.
+    static let preRollDuration: TimeInterval = 0.6
     /// After this much continuous silence, refresh Silero's recurrent state to
     /// prevent drift that can suppress the next onset after a long pause.
     static let idleResetDuration: TimeInterval = 20.0
+    /// Trailing silence kept on each phrase after the hangover is trimmed.
+    static let postRollDuration: TimeInterval = 0.4
 
     private static let sampleRate = 16000
 
@@ -83,6 +88,8 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
     /// Chunks processed since the last speech event, used to trigger a model
     /// state refresh after a long idle stretch.
     private var idleSamples = 0
+    /// Consecutive below-offset audio while a phrase is open (for adaptive cuts).
+    private var trailingSilence = 0
 
     /// Silero operates on fixed 4096-sample (256ms @16kHz) chunks.
     private let chunkSize = VadManager.chunkSize
@@ -125,6 +132,7 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
         self.seededPreRoll = 0
         self.idleSamples = 0
         self.triggered = false
+        self.trailingSilence = 0
 
         let (stream, cont) = AsyncStream<[Float]>.makeStream()
         self.continuation = cont
@@ -160,7 +168,9 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
             var samples = speechBuffer
             samples.append(contentsOf: pending)  // include the last partial chunk
             // Gate the trailing phrase on real-speech length too.
-            if samples.count - seededPreRoll >= minSpeechSamples, !samples.isEmpty {
+            // Exclude trailing silence so a buffer that is only silence (e.g.
+            // left over after an adaptive cut) isn't sent to Whisper.
+            if samples.count - seededPreRoll - trailingSilence >= minSpeechSamples, !samples.isEmpty {
                 tail = samples
             }
         }
@@ -168,6 +178,7 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
         pending.removeAll(keepingCapacity: true)
         preRoll.removeAll(keepingCapacity: true)
         seededPreRoll = 0
+        trailingSilence = 0
         triggered = false
         onSegment = nil
         return tail
@@ -177,9 +188,11 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
 
     private func process(_ chunk: [Float], vad: VadManager) async {
         do {
-            // Maintain the pre-roll ring buffer for every chunk, speech or not,
-            // so the audio just before onset is available to prepend.
-            appendToPreRoll(chunk)
+            // The pre-roll holds audio from *before* this chunk; this chunk is
+            // added after processing. (Previously the chunk was in the pre-roll
+            // and appended again on onset, duplicating 256 ms of audio and
+            // leaving only ~44 ms of real lead-in — clipping soft word onsets.)
+            defer { appendToPreRoll(chunk) }
 
             let result = try await vad.processStreamingChunk(
                 chunk, state: state, config: segmentationConfig
@@ -196,15 +209,22 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
                     speechBuffer.removeAll(keepingCapacity: true)
                     speechBuffer.append(contentsOf: preRoll)
                     seededPreRoll = preRoll.count
+                    trailingSilence = 0
                     speechBuffer.append(contentsOf: chunk)
                 } else if event.isEnd {
                     if triggered { speechBuffer.append(contentsOf: chunk) }
                     triggered = false
-                    let segment = speechBuffer
-                    let speechLen = segment.count - seededPreRoll
+                    // The buffer ends with ~`hangoverSilence` of silence. Keep a
+                    // short tail (word endings) and drop the rest: long silence
+                    // makes Whisper hallucinate ("Thank you.") and slows decoding.
+                    let trailing = min(speechBuffer.count, Int(Self.hangoverSilence * Double(Self.sampleRate)))
+                    let keepTail = Int(Self.postRollDuration * Double(Self.sampleRate))
+                    let segment = Array(speechBuffer.prefix(speechBuffer.count - max(0, trailing - keepTail)))
+                    let speechLen = speechBuffer.count - seededPreRoll - trailing
                     speechBuffer.removeAll(keepingCapacity: true)
                     seededPreRoll = 0
                     idleSamples = 0
+                    trailingSilence = 0
                     // Reject blips shorter than the minimum speech duration.
                     if speechLen >= minSpeechSamples, !segment.isEmpty {
                         onSegment?(segment)
@@ -212,6 +232,13 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
                 }
             } else if triggered {
                 speechBuffer.append(contentsOf: chunk)
+                if result.probability < Self.onsetThreshold - Self.offsetGap {
+                    trailingSilence += chunk.count
+                } else {
+                    trailingSilence = 0
+                }
+                softCutIfPaused()
+                flushIfTooLong()
             } else {
                 // Idle (no active phrase). Refresh Silero's recurrent state after
                 // a long continuous silence so accumulated drift can't suppress
@@ -225,6 +252,30 @@ final class SpeechSegmenter: SpeechSegmenting, @unchecked Sendable {
         } catch {
             VocaLogger.error(.audioEngine, "VAD processing failed: \(error.localizedDescription)")
         }
+    }
+
+    /// Long phrase + a shorter (breath-length) pause: emit it now. Silero's own
+    /// state stays "in speech"; if the speaker really stopped, its end event
+    /// later finds only silence in the buffer and the min-speech gate drops it.
+    private func softCutIfPaused() {
+        guard SegmentationPolicy.shouldSoftCut(segmentSamples: speechBuffer.count,
+                                               trailingSilenceSamples: trailingSilence) else { return }
+        let segment = speechBuffer
+        speechBuffer.removeAll(keepingCapacity: true)
+        seededPreRoll = 0
+        trailingSilence = 0
+        onSegment?(segment)
+    }
+
+    /// Continuous speech with no detectable pause: emit up to the quietest point near
+    /// the 30 s limit and keep the rest buffered (phrase stays open, no loss).
+    private func flushIfTooLong() {
+        guard speechBuffer.count >= SegmentationPolicy.maxSegmentSamples else { return }
+        let cut = SegmentationPolicy.splitIndex(for: speechBuffer)
+        let head = Array(speechBuffer[..<cut])
+        speechBuffer.removeFirst(cut)
+        seededPreRoll = 0
+        onSegment?(head)
     }
 
     /// Keep only the most recent `preRollCapacity` samples.

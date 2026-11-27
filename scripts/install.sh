@@ -64,9 +64,8 @@ install_app() {
     echo "│                                                            │"
     echo "│  Then hold Right Option (⌥) and start talking!             │"
     echo "│                                                            │"
-    echo "│  ⚠️  Permissions reset on every rebuild (ad-hoc signing)    │"
-    echo "│  After rebuilding, re-grant Accessibility & Input          │"
-    echo "│  Monitoring in System Settings → Privacy & Security        │"
+    echo "│  Permissions persist across rebuilds when signed with the  │"
+    echo "│  local identity (./scripts/setup-signing.sh, run once).    │"
     echo "└─────────────────────────────────────────────────────────────┘"
     echo ""
     echo "To rebuild after code changes:  ./scripts/install.sh"
@@ -80,7 +79,7 @@ install_cli() {
     cd "$PROJECT_DIR"
     swift build -c release
 
-    BINARY_PATH=".build/arm64-apple-macosx/release/VocaMac"
+    BINARY_PATH="$(swift build -c release --show-bin-path)/VocaMac"
 
     if [ ! -f "$BINARY_PATH" ]; then
         echo "❌ Build failed — binary not found at $BINARY_PATH"

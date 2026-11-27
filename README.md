@@ -251,9 +251,9 @@ Open Settings from the menu bar popover or with **⌘,**
 - **Hotkey** - Choose from Right Option, Right Command, Fn, function keys, etc.
 - **Language** - Auto-detect or specify (English, Spanish, French, German, Chinese, Japanese, and more)
 - **Launch at login**
+- **Auto mic off** - Automatically stop recording after a configurable number of seconds (5–1800) with no speech; continuous speech never turns it off
 
 ### Audio
-- **Max recording duration** - 30s, 60s, 120s, or 300s
 - **Silence detection** - Auto-stop recording after configurable silence
 - **Sound effects** - Toggle audio feedback for recording start/stop
 - **Input device** - Select which microphone to use
@@ -413,11 +413,22 @@ Each platform uses native technologies for the best possible integration, while 
 
 ## ⚠️ Known Limitations
 
-- **Permissions reset on rebuild**: Accessibility and Input Monitoring permissions reset on every rebuild (see below).
+- **Permissions reset on rebuild (ad-hoc builds only)**: run `make setup-signing` once and permissions persist across rebuilds (see below).
 - **First launch requires internet**: WhisperKit downloads the speech recognition model on first run. All subsequent launches work fully offline.
 - **macOS only**: Requires macOS 14 (Sonoma) or later.
 
-### Why Do Permissions Reset on Every Rebuild?
+### Keeping Permissions Across Rebuilds
+
+Run once per machine:
+
+```bash
+make setup-signing   # creates a self-signed "VocaMac Local Signing" identity in your login keychain
+make install         # build.sh now signs with it automatically
+```
+
+The app's designated requirement becomes `identifier "com.vocamac.app" and certificate leaf = H"…"`, which stays the same across builds, so macOS keeps your grants. If you previously used ad-hoc builds, clear the stale entries once (`tccutil reset Accessibility com.vocamac.app && tccutil reset ListenEvent com.vocamac.app`), grant again, and restart VocaMac. The identity is local only; it does not make the app distributable or notarized.
+
+### Why Do Permissions Reset on Every Rebuild (ad-hoc)?
 
 macOS tracks Accessibility and Input Monitoring permissions using the app's **CDHash** (a cryptographic hash of the code signature), not the bundle identifier. When you rebuild VocaMac with ad-hoc signing (`codesign --sign -`), the binary changes, producing a new CDHash, so macOS treats it as a completely new, untrusted app.
 
@@ -431,7 +442,8 @@ This is **not a bug**. It's macOS security by design, preventing modified apps f
 |---|---|---|
 | **Reset permissions on update** | Settings → Debug → Reset All Permissions (or `tccutil reset All com.vocamac.app`) | Recommended before each update |
 | **Re-grant manually** | System Settings → Privacy & Security after each rebuild | Per rebuild |
-| **Run from Terminal** | Grant permissions to Terminal.app once, then run `make run` or `.build/arm64-apple-macosx/release/VocaMac` | ✅ Always |
+| **Run from Terminal** | Grant permissions to Terminal.app once, then run `make run` or `"$(swift build -c release --show-bin-path)/VocaMac"` | ✅ Always |
+| **Local signing identity** | `make setup-signing` once, then rebuild | ✅ Always (this machine) |
 | **Developer ID signing** | Requires Apple Developer Program ($99/year), planned for future releases | ✅ Always |
 
 > **💡 Developer tip:** Add your Terminal app (Terminal.app or iTerm2) to both Accessibility and Input Monitoring in System Settings. Then run VocaMac directly from Terminal. Permissions are inherited and never reset.

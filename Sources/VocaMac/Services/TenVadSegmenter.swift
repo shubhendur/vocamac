@@ -23,9 +23,9 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
 
     static let onsetThreshold: Float = 0.5
     static let offsetThreshold: Float = 0.35
-    static let hangoverSilence: TimeInterval = 0.7
+    static let hangoverSilence: TimeInterval = SegmentationPolicy.pauseBeforeTranscribe
     static let minSpeechDuration: TimeInterval = 0.2
-    static let preRollDuration: TimeInterval = 0.3
+    static let preRollDuration: TimeInterval = 0.4
     /// Recreate the ten-vad handle after this much continuous idle silence so
     /// internal state can't drift and suppress the next onset.
     static let idleResetDuration: TimeInterval = 20.0
@@ -132,7 +132,7 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
         var tail: [Float]? = nil
         if triggered {
             let segment = speechBuffer
-            if segment.count - seededPreRoll >= minSpeechSamples, !segment.isEmpty {
+            if segment.count - seededPreRoll - trailingSilence >= minSpeechSamples, !segment.isEmpty {
                 tail = segment
             }
         }
@@ -170,7 +170,9 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
             return
         }
 
-        appendToPreRoll(frame)
+        // Pre-roll holds audio from before this frame (added after processing),
+        // so the onset frame isn't duplicated in the phrase.
+        defer { appendToPreRoll(frame) }
 
         if probability >= Self.onsetThreshold {
             // Confident speech.
@@ -183,13 +185,16 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
                 seededPreRoll = preRoll.count
             }
             speechBuffer.append(contentsOf: frame)
+            flushIfTooLong()
         } else if probability < Self.offsetThreshold {
             // Confident silence.
             if triggered {
                 // Keep buffering trailing audio (natural post-roll) during hangover.
                 speechBuffer.append(contentsOf: frame)
                 trailingSilence += frame.count
-                if trailingSilence >= hangoverSamples {
+                if trailingSilence >= hangoverSamples
+                    || SegmentationPolicy.shouldSoftCut(segmentSamples: speechBuffer.count,
+                                                        trailingSilenceSamples: trailingSilence) {
                     closeSegment()
                 }
             } else {
@@ -202,6 +207,7 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
             if triggered {
                 speechBuffer.append(contentsOf: frame)
                 trailingSilence = 0
+                flushIfTooLong()
             } else {
                 maybeRefreshOnIdle(frame.count)
             }
@@ -209,7 +215,9 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
     }
 
     private func closeSegment() {
-        let segment = speechBuffer
+        // Trim the hangover silence down to a short post-roll (see SpeechSegmenter).
+        let keepTail = Int(0.4 * Double(Self.sampleRate))
+        let segment = Array(speechBuffer.prefix(speechBuffer.count - max(0, trailingSilence - keepTail)))
         let speechLen = segment.count - seededPreRoll - trailingSilence
         speechBuffer.removeAll(keepingCapacity: true)
         triggered = false
@@ -220,6 +228,17 @@ final class TenVadSegmenter: SpeechSegmenting, @unchecked Sendable {
         if speechLen >= minSpeechSamples, !segment.isEmpty {
             onSegment?(segment)
         }
+    }
+
+    /// Continuous speech with no detectable pause: emit up to the quietest point near
+    /// the 30 s limit and keep the rest buffered (phrase stays open, no loss).
+    private func flushIfTooLong() {
+        guard speechBuffer.count >= SegmentationPolicy.maxSegmentSamples else { return }
+        let cut = SegmentationPolicy.splitIndex(for: speechBuffer)
+        let head = Array(speechBuffer[..<cut])
+        speechBuffer.removeFirst(cut)
+        seededPreRoll = 0
+        onSegment?(head)
     }
 
     private func maybeRefreshOnIdle(_ sampleCount: Int) {

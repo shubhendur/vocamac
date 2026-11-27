@@ -455,7 +455,7 @@ struct MenuBarView: View {
 
 /// A button style that highlights on hover, matching native macOS menu behavior.
 struct MenuRowButtonStyle: ButtonStyle {
-    @State private var isHovered = false
+    @ViewState private var isHovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -477,7 +477,7 @@ struct ResourceBadge: View {
     let value: String
     let details: [(String, String)]
 
-    @State private var isHovered = false
+    @ViewState private var isHovered = false
 
     var body: some View {
         HStack(spacing: 3) {
